@@ -13,8 +13,8 @@ return new class extends Migration
     {
         Schema::create('gelombang', function (Blueprint $table) {
             $table->id();
-            $table->string('nama', '50');
-            $table->integer('kuota');
+            $table->string('nama', 50);
+            $table->unsignedInteger('kuota');
             $table->date('tanggal_tutup');
             $table->timestamps();
         });

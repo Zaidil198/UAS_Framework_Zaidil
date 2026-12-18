@@ -2,13 +2,12 @@
 
 namespace Database\Seeders;
 
-use App;
 use Illuminate\Database\Console\Seeds\WithoutModelEvents;
 use Illuminate\Database\Seeder;
 use App\Models\User;
 use Illuminate\Support\Facades\Hash;
-use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
+use Spatie\Permission\Models\Permission;
 
 class RolePermissionSeeder extends Seeder
 {
@@ -17,19 +16,27 @@ class RolePermissionSeeder extends Seeder
      */
     public function run(): void
     {
-        $menus = ['menu-admin', 'menu-mahasiswa', 'menu-role'. 'menu-user'];
-        foreach ($menus as $m) Permission::firstOrCreate(['name' => $m]);
+        $permissions = ['lihat-pendaftaran', 'kelola-pendaftaran'];
+        foreach ($permissions as $p) {
+            Permission::firstOrCreate(['name' => $p]);
+        }
 
-        $admin = Role::firstOrCreate(['name'=>'admin']);
-        $admin -> syncPermission($menus);
+        $admin = Role::firstOrCreate(['name' => 'admin']);
+        $admin->syncPermissions($permissions);
 
-        Role::firstOrCreate(['name' => 'mahasiswa']);
-        
-        $user = User::firstOrCreate(
+        $mahasiswa = Role::firstOrCreate(['name' => 'mahasiswa']);
+        $mahasiswa->syncPermissions(['lihat-pendaftaran']);
+
+        $userAdmin = User::firstOrCreate(
             ['email' => 'admin@example.test'],
-            ['name' => 'admin', 'password' => Hash::make('password')]
+            ['name' => 'Admin Bootcamp', 'password' => Hash::make('password')]
         );
+        $userAdmin->syncRoles(['admin']);
 
-        $user->assignRole('admin');
+        $userMhs = User::firstOrCreate(
+            ['email' => 'mahasiswa@example.test'],
+            ['name' => 'Peserta Contoh', 'password' => Hash::make('password')]
+        );
+        $userMhs->syncRoles(['mahasiswa']);
     }
 }

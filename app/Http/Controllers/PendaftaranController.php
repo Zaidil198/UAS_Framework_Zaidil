@@ -2,330 +2,203 @@
 
 namespace App\Http\Controllers;
 
+use Illuminate\Http\Request;
 use App\Http\Requests\PendaftaranBootcampRequest;
 use App\Models\Gelombang;
 use App\Models\PendaftaranBootcamp;
 use App\Models\User;
 use App\Services\ImageUploadService;
 use Barryvdh\DomPDF\Facade\Pdf;
-use Illuminate\Http\RedirectResponse;
-use Illuminate\Http\Request;
-use Illuminate\View\View;
-use Throwable;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 
 class PendaftaranController extends Controller
 {
-    public function __construct(
-        private readonly ImageUploadService $imageUploadService
-    ) {
+    public function start()
+    {
+        if (!session()->has('registrasi.step_1')) {
+            return redirect()->route('registrasi.step', 1);
+        }
+        if (!session()->has('registrasi.step_2')) {
+            return redirect()->route('registrasi.step', 2);
+        }
+        return redirect()->route('registrasi.step', 3);
     }
 
-    public function start(): RedirectResponse
+    public function show(int $step)
     {
-        $missingStep = $this->firstIncompleteStep();
+        abort_unless(in_array($step, [1, 2, 3], true), 404);
 
-        if ($missingStep !== null) {
-            return redirect()->route('registrasi.step', ['step' => $missingStep]);
+        if ($redirect = $this->cekUrutanStep($step)) {
+            return $redirect;
         }
 
-        return redirect()->route('registrasi.step', ['step' => 3]);
-    }
-
-    public function show(int $step): View|RedirectResponse
-    {
-        abort_if(! in_array($step, [1, 2, 3], true), 404);
-
-        if ($step > 1) {
-            $missingStep = $this->firstIncompleteStepUpTo($step - 1);
-            if ($missingStep !== null) {
-                return redirect()
-                    ->route('registrasi.step', ['step' => $missingStep])
-                    ->with('error', "Selesaikan Langkah {$missingStep} terlebih dahulu sebelum melanjutkan.");
-            }
-        }
-
-        $stepData = session("registrasi.step_{$step}", []);
-        $gelombang = Gelombang::withCount('pendaftaran')->orderBy('id')->get();
-        $completedSteps = $this->completedSteps();
+        $completedSteps = [];
+        if (session()->has('registrasi.step_1')) $completedSteps[] = 1;
+        if (session()->has('registrasi.step_2')) $completedSteps[] = 2;
 
         return view('registrasi.index', [
-            'step' => $step,
-            'data' => $stepData,
-            'gelombang' => $gelombang,
+            'step'           => $step,
+            'data'           => session('registrasi.data', []),
+            'gelombang'      => Gelombang::withCount('pendaftaran')->get(),
             'completedSteps' => $completedSteps,
         ]);
     }
 
-    public function store(PendaftaranBootcampRequest $request, int $step): RedirectResponse
+    public function store(PendaftaranBootcampRequest $request, int $step, ImageUploadService $imageService)
     {
-        abort_if(! in_array($step, [1, 2, 3], true), 404);
+        abort_unless(in_array($step, [1, 2, 3], true), 404);
 
-        if ($step > 1) {
-            $missingStep = $this->firstIncompleteStepUpTo($step - 1);
-            if ($missingStep !== null) {
-                return redirect()
-                    ->route('registrasi.step', ['step' => $missingStep])
-                    ->with('error', "Selesaikan Langkah {$missingStep} terlebih dahulu sebelum melanjutkan.");
-            }
+        if ($redirect = $this->cekUrutanStep($step)) {
+            return $redirect;
         }
 
         $validated = $request->validated();
 
         if ($step === 1) {
-            $payload = $validated;
-            $payload['password_encrypted'] = Crypt::encryptString($validated['password']);
-            unset($payload['password'], $payload['password_confirmation']);
-
-            session()->put('registrasi.step_1', $payload);
-            $this->syncCombinedSessionData();
-
-            return redirect()
-                ->route('registrasi.step', ['step' => 2])
-                ->with('success', 'Data Langkah 1 berhasil disimpan.');
+            $validated['password'] = Crypt::encryptString($validated['password']);
+            unset($validated['password_confirmation']);
         }
 
-        if ($step === 2) {
-            session()->put('registrasi.step_2', $validated);
-            $this->syncCombinedSessionData();
+        if ($step === 1 || $step === 2) {
+            session()->put("registrasi.step_{$step}", $validated);
+            $gabungan = array_merge(
+                session('registrasi.step_1', []),
+                session('registrasi.step_2', [])
+            );
+            session()->put('registrasi.data', $gabungan);
 
-            return redirect()
-                ->route('registrasi.step', ['step' => 3])
-                ->with('success', 'Data Langkah 2 berhasil disimpan.');
+            return redirect()->route('registrasi.step', $step + 1)
+                ->with('success', "Langkah {$step} berhasil disimpan.");
         }
 
-        return $this->finalize($request, $validated);
+        return $this->finalize($request, $validated, $imageService);
     }
 
-    private function finalize(PendaftaranBootcampRequest $request, array $step3Data): RedirectResponse
+    private function finalize(Request $request, array $step3, ImageUploadService $imageService)
     {
-        $step1 = session('registrasi.step_1');
-        $step2 = session('registrasi.step_2');
+        $data = array_merge(session('registrasi.data', []), $step3);
 
-        if (empty($step1) || empty($step2)) {
-            $missing = empty($step1) ? 1 : 2;
-            return redirect()
-                ->route('registrasi.step', ['step' => $missing])
-                ->with('error', 'Data pendaftaran sebelumnya tidak lengkap. Silakan lengkapi kembali.');
+        // Cek ulang email, NIK, dan kuota gelombang
+        if (User::where('email', $data['email'])->exists()) {
+            return redirect()->route('registrasi.step', 1)->with('error', 'Email sudah terdaftar.');
+        }
+        if (PendaftaranBootcamp::where('nik', $data['nik'])->exists()) {
+            return redirect()->route('registrasi.step', 1)->with('error', 'NIK sudah terdaftar.');
         }
 
-        $email = strtolower(trim((string) $step1['email']));
-        $nik = (string) $step1['nik'];
-
-        if (User::where('email', $email)->exists()) {
-            return redirect()
-                ->route('registrasi.step', ['step' => 1])
-                ->withInput($step1)
-                ->with('error', 'Email sudah terdaftar.');
+        $gelombang = Gelombang::withCount('pendaftaran')->find($data['gelombang_id']);
+        if (!$gelombang || $gelombang->tanggal_tutup->lt(today())) {
+            return redirect()->route('registrasi.step', 2)->with('error', 'Gelombang pendaftaran sudah ditutup.');
+        }
+        if ($gelombang->pendaftaran_count >= $gelombang->kuota) {
+            return redirect()->route('registrasi.step', 2)->with('error', 'Kuota gelombang ini sudah penuh.');
         }
 
-        if (PendaftaranBootcamp::where('nik', $nik)->exists()) {
-            return redirect()
-                ->route('registrasi.step', ['step' => 1])
-                ->withInput($step1)
-                ->with('error', 'NIK sudah terdaftar.');
-        }
-
-        $gelombang = Gelombang::withCount('pendaftaran')->find($step2['gelombang_id'] ?? null);
-        if (! $gelombang || $gelombang->tanggal_tutup->lt(now()->startOfDay()) || $gelombang->pendaftaran_count >= $gelombang->kuota) {
-            return redirect()
-                ->route('registrasi.step', ['step' => 2])
-                ->with('error', 'Gelombang tidak tersedia, sudah ditutup, atau kuotanya sudah penuh.');
-        }
-
-        $uploadedFotoPath = null;
-        $uploadedBerkasPath = null;
+        $fotoPath = null;
+        $berkasPath = null;
 
         try {
-            $uploadedFotoPath = $this->imageUploadService->store($request->file('foto'), 'pendaftaran', 600);
-            $uploadedBerkasPath = $request->file('berkas')->store('pendaftaran/berkas', 'public');
+            $fotoPath = $imageService->store($request->file('foto'), 'pendaftaran', 600);
+            $berkasPath = $request->file('berkas')->store('pendaftaran/berkas', 'public');
 
-            $plainPassword = Crypt::decryptString($step1['password_encrypted']);
-
-            $pendaftaran = DB::transaction(function () use (
-                $step1,
-                $step2,
-                $step3Data,
-                $email,
-                $nik,
-                $plainPassword,
-                $uploadedFotoPath,
-                $uploadedBerkasPath
-            ): PendaftaranBootcamp {
-                $lockedGelombang = Gelombang::whereKey($step2['gelombang_id'])
-                    ->lockForUpdate()
-                    ->first();
-
-                $terpakai = PendaftaranBootcamp::where('gelombang_id', $lockedGelombang->id)
-                    ->lockForUpdate()
-                    ->count();
-
-                if (! $lockedGelombang || $lockedGelombang->tanggal_tutup->lt(now()->startOfDay()) || $terpakai >= $lockedGelombang->kuota) {
-                    throw new \RuntimeException('Kuota gelombang sudah penuh atau pendaftaran gelombang telah ditutup.');
-                }
-
+            $pendaftaran = DB::transaction(function () use ($data, $fotoPath, $berkasPath) {
                 $user = User::create([
-                    'name' => $step1['nama_lengkap'],
-                    'email' => $email,
-                    'password' => $plainPassword,
+                    'name'     => $data['nama_lengkap'],
+                    'email'    => $data['email'],
+                    'password' => Crypt::decryptString($data['password']),
                 ]);
                 $user->assignRole('mahasiswa');
 
-                $nomorPendaftaran = $this->generateNomorPendaftaran();
+                $tahun = now()->year;
+                $prefix = "REG-{$tahun}-";
+                $last = PendaftaranBootcamp::where('nomor_pendaftaran', 'like', $prefix . '%')
+                    ->lockForUpdate()
+                    ->orderByDesc('nomor_pendaftaran')
+                    ->value('nomor_pendaftaran');
+                $urut = $last ? ((int) substr($last, strlen($prefix))) + 1 : 1;
+                $nomor = $prefix . str_pad((string) $urut, 4, '0', STR_PAD_LEFT);
 
                 return PendaftaranBootcamp::create([
-                    'user_id' => $user->id,
-                    'nomor_pendaftaran' => $nomorPendaftaran,
-                    'nama_lengkap' => $step1['nama_lengkap'],
-                    'nik' => $nik,
-                    'tanggal_lahir' => $step1['tanggal_lahir'],
-                    'jenis_kelamin' => $step1['jenis_kelamin'],
-                    'no_hp' => $step1['no_hp'],
-                    'kota' => $step1['kota'],
-                    'alamat' => $step1['alamat'],
-                    'jalur' => $step2['jalur'],
-                    'kampus' => $step2['jalur'] === 'mahasiswa' ? ($step2['kampus'] ?? null) : null,
-                    'nim' => $step2['jalur'] === 'mahasiswa' ? ($step2['nim'] ?? null) : null,
-                    'perusahaan' => $step2['jalur'] === 'karyawan' ? ($step2['perusahaan'] ?? null) : null,
-                    'jabatan' => $step2['jalur'] === 'karyawan' ? ($step2['jabatan'] ?? null) : null,
-                    'pendidikan_terakhir' => $step2['pendidikan_terakhir'],
-                    'asal_institusi' => $step2['asal_institusi'],
-                    'program_bootcamp' => $step2['program_bootcamp'],
-                    'gelombang_id' => $lockedGelombang->id,
-                    'pengalaman' => $step2['pengalaman'] ?? null,
-                    'ukuran_kaos' => $step3Data['ukuran_kaos'],
-                    'sumber_informasi' => $step3Data['sumber_informasi'],
-                    'catatan' => $step3Data['catatan'] ?? null,
-                    'foto' => $uploadedFotoPath,
-                    'berkas' => $uploadedBerkasPath,
-                    'setuju_syarat' => true,
-                    'status' => PendaftaranBootcamp::STATUS_MENUNGGU,
+                    'user_id'             => $user->id,
+                    'nomor_pendaftaran'   => $nomor,
+                    'nama_lengkap'        => $data['nama_lengkap'],
+                    'nik'                 => $data['nik'],
+                    'tanggal_lahir'       => $data['tanggal_lahir'],
+                    'jenis_kelamin'       => $data['jenis_kelamin'],
+                    'no_hp'               => $data['no_hp'],
+                    'kota'                => $data['kota'],
+                    'alamat'              => $data['alamat'],
+                    'jalur'               => $data['jalur'],
+                    'kampus'              => $data['kampus'] ?? null,
+                    'nim'                 => $data['nim'] ?? null,
+                    'perusahaan'          => $data['perusahaan'] ?? null,
+                    'jabatan'             => $data['jabatan'] ?? null,
+                    'pendidikan_terakhir' => $data['pendidikan_terakhir'],
+                    'asal_institusi'      => $data['asal_institusi'],
+                    'program_bootcamp'    => $data['program_bootcamp'],
+                    'gelombang_id'        => $data['gelombang_id'],
+                    'pengalaman'          => $data['pengalaman'] ?? null,
+                    'ukuran_kaos'         => $data['ukuran_kaos'],
+                    'sumber_informasi'    => $data['sumber_informasi'],
+                    'catatan'             => $data['catatan'] ?? null,
+                    'foto'                => $fotoPath,
+                    'berkas'              => $berkasPath,
+                    'setuju_syarat'       => true,
+                    'status'              => PendaftaranBootcamp::STATUS_MENUNGGU,
                 ]);
             });
-        } catch (Throwable $e) {
-            $this->imageUploadService->delete($uploadedFotoPath);
-            if (! empty($uploadedBerkasPath) && Storage::disk('public')->exists($uploadedBerkasPath)) {
-                Storage::disk('public')->delete($uploadedBerkasPath);
+        } catch (\Throwable $e) {
+            $imageService->delete($fotoPath);
+            if ($berkasPath && Storage::disk('public')->exists($berkasPath)) {
+                Storage::disk('public')->delete($berkasPath);
             }
-
-            if ($e instanceof \RuntimeException) {
-                return redirect()
-                    ->route('registrasi.step', ['step' => 2])
-                    ->with('error', $e->getMessage());
-            }
-
             throw $e;
         }
 
-        $namaGelombang = $gelombang->nama;
-        $labelJalur = config('bootcamp.jalur')[$pendaftaran->jalur] ?? $pendaftaran->jalur;
-
         session()->forget('registrasi');
-
         session()->flash('registrasi_sukses', [
-            'nomor' => $pendaftaran->nomor_pendaftaran,
-            'nama' => $pendaftaran->nama_lengkap,
-            'email' => $email,
-            'jalur' => $labelJalur,
-            'program' => $pendaftaran->program_bootcamp,
-            'gelombang' => $namaGelombang,
+            'nomor'     => $pendaftaran->nomor_pendaftaran,
+            'nama'      => $pendaftaran->nama_lengkap,
+            'email'     => $data['email'],
+            'jalur'     => config('bootcamp.jalur')[$pendaftaran->jalur] ?? $pendaftaran->jalur,
+            'program'   => $pendaftaran->program_bootcamp,
+            'gelombang' => $gelombang->nama,
         ]);
 
         return redirect()->route('registrasi.sukses');
     }
 
-    public function success(): View|RedirectResponse
+    public function success()
     {
-        if (! session()->has('registrasi_sukses')) {
+        $info = session('registrasi_sukses');
+        if (!$info) {
             return redirect()->route('registrasi.start');
         }
-
-        return view('registrasi.success');
+        return view('registrasi.success', compact('info'));
     }
 
     public function bukti(Request $request, string $nomor)
     {
-        $emailQuery = strtolower(trim((string) $request->query('email', '')));
-        abort_if($emailQuery === '', 404);
-
+        $email = strtolower(trim((string) $request->query('email')));
         $pendaftaran = PendaftaranBootcamp::with(['user', 'gelombang'])
             ->where('nomor_pendaftaran', $nomor)
-            ->whereHas('user', function ($query) use ($emailQuery): void {
-                $query->where('email', $emailQuery);
-            })
-            ->first();
+            ->whereHas('user', fn ($q) => $q->where('email', $email))
+            ->firstOrFail();
 
-        abort_if(! $pendaftaran, 404);
-
-        $pdf = Pdf::loadView('registrasi.bukti-pdf', [
-            'pendaftaran' => $pendaftaran,
-        ]);
-
-        return $pdf->download('bukti-' . $pendaftaran->nomor_pendaftaran . '.pdf');
+        return Pdf::loadView('registrasi.bukti-pdf', compact('pendaftaran'))
+            ->download("bukti-{$nomor}.pdf");
     }
 
-    private function generateNomorPendaftaran(): string
+    private function cekUrutanStep(int $step)
     {
-        $year = now()->format('Y');
-        $prefix = "REG-{$year}-";
-
-        $lastRecord = PendaftaranBootcamp::where('nomor_pendaftaran', 'like', $prefix . '%')
-            ->orderBy('nomor_pendaftaran', 'desc')
-            ->lockForUpdate()
-            ->first();
-
-        $nextNumber = 1;
-        if ($lastRecord) {
-            $lastSequence = (int) substr($lastRecord->nomor_pendaftaran, strlen($prefix));
-            $nextNumber = $lastSequence + 1;
+        if ($step >= 2 && !session()->has('registrasi.step_1')) {
+            return redirect()->route('registrasi.step', 1)->with('error', 'Selesaikan Langkah 1 terlebih dahulu.');
         }
-
-        return $prefix . str_pad((string) $nextNumber, 4, '0', STR_PAD_LEFT);
-    }
-
-    private function syncCombinedSessionData(): void
-    {
-        $step1 = session('registrasi.step_1', []);
-        $step2 = session('registrasi.step_2', []);
-        session()->put('registrasi.data', array_merge($step1, $step2));
-    }
-
-    private function firstIncompleteStep(): ?int
-    {
-        if (empty(session('registrasi.step_1'))) {
-            return 1;
+        if ($step >= 3 && !session()->has('registrasi.step_2')) {
+            return redirect()->route('registrasi.step', 2)->with('error', 'Selesaikan Langkah 2 terlebih dahulu.');
         }
-
-        if (empty(session('registrasi.step_2'))) {
-            return 2;
-        }
-
         return null;
-    }
-
-    private function firstIncompleteStepUpTo(int $maxStep): ?int
-    {
-        for ($i = 1; $i <= $maxStep; $i++) {
-            if (empty(session("registrasi.step_{$i}"))) {
-                return $i;
-            }
-        }
-
-        return null;
-    }
-
-    private function completedSteps(): array
-    {
-        $completed = [];
-        if (! empty(session('registrasi.step_1'))) {
-            $completed[] = 1;
-        }
-        if (! empty(session('registrasi.step_2'))) {
-            $completed[] = 2;
-        }
-
-        return $completed;
     }
 }
